@@ -1,0 +1,83 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Bisa langsung upload file .zip ke repo: workflow yang mengekstraknya sendiri.
+      # Kalau tidak ada zip, proyek dibaca langsung dari repo.
+      - name: Siapkan proyek
+        run: |
+          if ls ./*.zip >/dev/null 2>&1; then
+            ZIP=$(ls ./*.zip | head -1)
+            mkdir -p "$RUNNER_TEMP/proj"
+            unzip -q -o "$ZIP" -d "$RUNNER_TEMP/proj"
+            echo "PROJ=$RUNNER_TEMP/proj" >> "$GITHUB_ENV"
+          else
+            echo "PROJ=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Siapkan kunci tanda tangan
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          else
+            echo "KEYSTORE_PATH=$PROJ/signing/release.jks" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build APK rilis
+        working-directory: ${{ env.PROJ }}
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || 'xb7pAIiosml1gKlBnlxq' }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'yumantara' }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'xb7pAIiosml1gKlBnlxq' }}
+        run: gradle assembleRelease --no-daemon
+
+      - name: Periksa tanda tangan
+        working-directory: ${{ env.PROJ }}
+        run: |
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | tail -1)
+          HASH=$("$TOOLS/apksigner" verify --print-certs "$APK" | grep "SHA-256" | head -1 | awk '{print $NF}')
+          EXP=$(grep -oP 'EXPECTED_SIG_SHA256 = "\K[0-9a-f]*' app/src/main/java/app/gamespace/xboost/Watermark.kt)
+          echo "### SHA-256 penandatangan: \`$HASH\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$EXP" ] && [ "$EXP" != "$HASH" ]; then
+            echo "Hash tidak cocok dengan EXPECTED_SIG_SHA256 di Watermark.kt. Perbarui lalu push ulang." >&2
+            exit 1
+          fi
+          cp "$APK" "$GITHUB_WORKSPACE/XBoostGameSpace.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XBoostGameSpace-apk
+          path: XBoostGameSpace.apk
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.0.${{ github.run_number }}
+          name: XBoost GameSpace 2.0 build ${{ github.run_number }}
+          files: XBoostGameSpace.apk
